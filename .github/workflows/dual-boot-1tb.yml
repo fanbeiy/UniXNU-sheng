@@ -1,0 +1,551 @@
+name: sheng macOS 1TB dual-boot (unixnu)
+
+on:
+  workflow_dispatch:
+    inputs:
+      page_size:
+        description: CPU page size (16k default 16K/4K hybrid; 4k optional)
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      ram:
+        description: UEFI RAM memory-map target (16gb recommended for 16GB Pad 6S Pro)
+        type: choice
+        options: ["16gb", "12gb", "8gb", "all"]
+        default: "16gb"
+      root_storage:
+        description: Build the unixnu root image (userdata-root.img.zst)
+        type: boolean
+        default: true
+      build_f2fs_helper:
+        description: Cross-compile patched static AArch64 f2fs-shrink helper for TWRP
+        type: boolean
+        default: true
+      unique_chip_id:
+        description: Optional 8-hex-digit platform seed (empty uses secret UNIXNU_UNIQUE_CHIP_ID, else 00000001)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dual-boot-1tb-${{ github.ref }}-${{ inputs.page_size }}-${{ inputs.ram }}
+  cancel-in-progress: false
+
+jobs:
+  f2fs-helper:
+    if: inputs.build_f2fs_helper
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Resolve pinned UniXNU core commit
+        id: refs
+        run: |
+          python3 - device/configs/companion-pins.toml <<'PY'
+          import os, re, sys, tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+          sha = data['companion']['unixnu']['commit']
+          if not re.fullmatch(r'[0-9a-f]{40}', sha):
+              raise SystemExit(f'Invalid companion.unixnu.commit: {sha!r}')
+          print(f'Pinned UniXNU commit: {sha}')
+          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as out:
+              out.write(f'unixnu_ref={sha}\n')
+          PY
+
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+
+      - name: Install cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc gcc-aarch64-linux-gnu file
+
+      - name: Patch f2fs-shrink.c for mixed kernel version stamps
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('UniXNU/scripts/dual_sys/f2fs-shrink.c')
+          text = path.read_text(encoding='utf-8')
+
+          old_defs = """#define F2FS_MAGIC 0xf2f52010U
+          #define F2FS_IOC_RESIZE_FS _IOW(0xf5, 16, uint64_t)
+          #define BLOCK_BYTES UINT64_C(4096)
+          #endif"""
+          new_defs = """#define F2FS_MAGIC 0xf2f52010U
+          #define F2FS_IOC_RESIZE_FS _IOW(0xf5, 16, uint64_t)
+          #define BLOCK_BYTES UINT64_C(4096)
+          #define SUPER_BYTES 3072
+          /* Packed field 0x684 (256 bytes) records the release of the kernel that last
+             mounted the filesystem. Each superblock copy keeps the release of whichever
+             kernel wrote it (sheng: 5.15.144 TWRP vs 5.15.195 MorizukiNeko), so compare
+             the copies with this stamp masked out. */
+          #define KERNEL_STAMP_OFFSET 0x684
+          #define KERNEL_STAMP_BYTES 256
+          #endif"""
+          old_defs = '\n'.join(line[10:] if line.startswith('          ') else line for line in old_defs.splitlines())
+          new_defs = '\n'.join(line[10:] if line.startswith('          ') else line for line in new_defs.splitlines())
+          assert text.count(old_defs) == 1, 'Expected f2fs-shrink.c macro block not found exactly once'
+          text = text.replace(old_defs, new_defs, 1)
+
+          old_cmp = """    if (memcmp(s, t, 3072) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
+                  le32(s + 20) != 9 || le32(s + 24) != 1 ||
+                  le32(s + 8) + le32(s + 12) != 12 ||
+                  le32(s + 8) < 9 || le32(s + 8) > 12)
+                  fail("unsupported F2FS geometry or disagreeing superblocks");
+              /* devs[0].path begins at byte 2201 in the packed F2FS superblock. */
+              if (s[2201] || (le32(s + 2180) & 2))
+                  fail("multi-device or zoned F2FS is unsupported");"""
+          new_cmp = """    for (unsigned i = 0; i < 2; i++) {
+                  const unsigned char *c = copies[i] + 1024;
+                  if (le32(c) != F2FS_MAGIC || le32(c + 16) != 12 || le32(c + 20) != 9 ||
+                      le32(c + 24) != 1 || le32(c + 8) + le32(c + 12) != 12 ||
+                      le32(c + 8) < 9 || le32(c + 8) > 12)
+                      fail("unsupported F2FS geometry or disagreeing superblocks");
+                  /* devs[0].path begins at byte 2201 in the packed F2FS superblock. */
+                  if (c[2201] || (le32(c + 2180) & 2))
+                      fail("multi-device or zoned F2FS is unsupported");
+              }
+              unsigned char masked[2][SUPER_BYTES];
+              memcpy(masked[0], s, SUPER_BYTES);
+              memcpy(masked[1], t, SUPER_BYTES);
+              memset(masked[0] + KERNEL_STAMP_OFFSET, 0, KERNEL_STAMP_BYTES);
+              memset(masked[1] + KERNEL_STAMP_OFFSET, 0, KERNEL_STAMP_BYTES);
+              if (memcmp(masked[0], masked[1], SUPER_BYTES))
+                  fail("unsupported F2FS geometry or disagreeing superblocks");"""
+          old_cmp = '\n'.join(line[10:] if line.startswith('          ') else line for line in old_cmp.splitlines())
+          new_cmp = '\n'.join(line[10:] if line.startswith('          ') else line for line in new_cmp.splitlines())
+          assert text.count(old_cmp) == 1, 'Expected f2fs-shrink.c superblock comparison block not found exactly once'
+          text = text.replace(old_cmp, new_cmp, 1)
+
+          path.write_text(text, encoding='utf-8', newline='\n')
+          print('Patched f2fs-shrink.c successfully')
+          PY
+          git -C UniXNU diff scripts/dual_sys/f2fs-shrink.c
+
+      - name: Run dual_sys unit tests and host self-test
+        run: |
+          python3 UniXNU/scripts/dual_sys/test_dual_sys.py
+          gcc -O2 -Wall -Wextra -Werror UniXNU/scripts/dual_sys/f2fs-shrink.c -o /tmp/f2fs-shrink-host
+          /tmp/f2fs-shrink-host self-test
+
+      - name: Cross-compile static AArch64 f2fs-shrink
+        run: |
+          mkdir -p helper-artifacts
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror \
+            UniXNU/scripts/dual_sys/f2fs-shrink.c \
+            -o helper-artifacts/f2fs-shrink
+          INFO=$(file helper-artifacts/f2fs-shrink)
+          echo "$INFO"
+          echo "$INFO" | grep -q "ARM aarch64"
+          echo "$INFO" | grep -q "statically linked"
+          (cd helper-artifacts && sha256sum f2fs-shrink > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload f2fs-shrink artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: f2fs-shrink-aarch64
+          path: helper-artifacts/
+          retention-days: 7
+
+  macos-images:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      UNIXNU_IPSW_JOBS: 16
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out device sources
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: Verify board.toml 1TB unixnu dual-boot geometry
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          board = tomllib.loads(Path('device/board.toml').read_text(encoding='utf-8'))
+          ud = board['userdata']
+          data_gib = board['os_overrides']['macos-27.3-26C5035r']['payload']['runtime']['data_gib']
+          assert ud['first_lba'] == 224191232, f"Unexpected first_lba: {ud['first_lba']}"
+          assert ud['last_lba'] == 257745663, f"Unexpected last_lba: {ud['last_lba']}"
+          assert ud['lba_bytes'] == 4096, f"Unexpected lba_bytes: {ud['lba_bytes']}"
+          assert (ud['last_lba'] - ud['first_lba'] + 1) * ud['lba_bytes'] == 128 * (1 << 30), 'unixnu size must be exact 128 GiB'
+          assert data_gib == 96, f"Unexpected macOS data_gib: {data_gib}"
+          print('board.toml geometry verified: unixnu 128 GiB (224191232..257745663), macOS data_gib=96')
+          PY
+
+      - name: Patch ShengUfs to bind strictly to unixnu partition
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('device/drivers/ShengUfs/RootLayout.h')
+          text = path.read_text(encoding='utf-8')
+          replacements = [
+              ('static const char wanted[] = "userdata";', 'static const char wanted[] = "unixnu";'),
+              ('*why = "duplicate userdata partition";', '*why = "duplicate unixnu partition";'),
+              ('*why = "no userdata partition";', '*why = "no unixnu partition";'),
+          ]
+          for old, new in replacements:
+              cnt = text.count(old)
+              assert cnt == 1, f'Expected exact 1 occurrence of {old!r}, got {cnt}'
+              text = text.replace(old, new, 1)
+          path.write_text(text, encoding='utf-8', newline='\n')
+          check = path.read_text(encoding='utf-8')
+          assert 'static const char wanted[] = "unixnu";' in check
+          assert 'static const char wanted[] = "userdata";' not in check
+          print('Patched ShengUfs/RootLayout.h to target unixnu exclusively')
+          PY
+          git -C device/drivers/ShengUfs diff RootLayout.h
+
+      - name: Resolve refs, seed, and credentials
+        id: refs
+        env:
+          PAGE_SIZE: ${{ inputs.page_size }}
+          INPUT_SEED: ${{ inputs.unique_chip_id }}
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          SECRET_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+        run: |
+          eval "$(python3 - device/configs/companion-pins.toml <<'PY'
+          import re, shlex, sys, tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+          for key in ('unixnu', 'nativemetal', 'uefi'):
+              sha = data['companion'][key]['commit']
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid or missing 40-hex commit for companion.{key}: {sha!r}')
+              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          PY
+          )"
+          SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+            exit 1
+          fi
+          SEED=$(echo "$SEED" | tr 'A-F' 'a-f')
+          if [ -z "$INPUT_SEED" ] && [ -z "$SECRET_SEED" ]; then
+            echo "::notice::Using public default platform seed 00000001 (fresh Data init uses aks-data-identity=2; normal boots default to aks-data-identity=1)."
+          fi
+          if [ -z "$SECRET_PASSWORD" ]; then
+            LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD secret is not set; using default password 'password' for user 'unixnu'. Change it after first login!"
+          else
+            LAB_PASSWORD="$SECRET_PASSWORD"
+          fi
+          CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
+          DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
+          echo "Resolved pinned companion commits:"
+          echo "  UniXNU:      $PIN_UNIXNU"
+          echo "  NativeMetal: $PIN_NATIVEMETAL"
+          echo "  uefi-sheng:  $PIN_UEFI"
+          {
+            echo "core_ref=$PIN_UNIXNU"
+            echo "nativemetal_ref=$PIN_NATIVEMETAL"
+            echo "uefi_ref=$PIN_UEFI"
+            echo "cfg_dir=$CFG_DIR"
+            echo "defconfig=$DEFCONFIG"
+            echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/$CFG_DIR"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "UNIXNU_UNIQUE_CHIP_ID=$SEED"
+            echo "UNIXNU_LAB_PASSWORD=$LAB_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Check out core sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out NativeMetal sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          path: NativeMetal
+
+      - name: Check out firmware sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ steps.refs.outputs.uefi_ref }}
+          path: uefi-sheng
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Restore build inputs (excluding Data seed)
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-dual-1tb-96g-v1-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-dual-1tb-96g-v1-${{ inputs.page_size }}-${{ runner.os }}-
+          path: |
+            UniXNU/out/feeds
+            NativeMetal/target
+            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
+
+      - name: Install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: Identify kernel SDK cache
+        id: kernel-sdk
+        env:
+          PAGE_SIZE: ${{ inputs.page_size }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, os, subprocess
+          from pathlib import Path
+          version = (
+              subprocess.check_output(['xcodebuild', '-version'])
+              + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+              + os.environ['PAGE_SIZE'].encode()
+          )
+          key = f"sheng-macos27-dual-1tb-kernel-v1-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
+              output.write('key=' + key + '\n')
+          PYTHON
+
+      - name: Restore kernel compile records
+        id: kernel-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
+            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
+
+      - name: Prepare installation (fresh 96 GiB Data seed)
+        working-directory: UniXNU
+        env:
+          DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          WORK_DIR: ${{ github.workspace }}/${{ steps.refs.outputs.work_dir }}
+        run: |
+          rm -f "$WORK_DIR/runtime/data.dbr"
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          if [ '${{ inputs.root_storage }}' = true ]; then
+            python3 ../device/scripts/prepare-macos-install.py
+          else
+            python3 ../device/scripts/prepare-macos-install.py --reuse-policies
+          fi
+          python3 - "$WORK_DIR/runtime/data.dbr" <<'PY'
+          import struct, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          assert p.is_file(), f'data.dbr missing: {p}'
+          hdr = p.read_bytes()[:32]
+          assert hdr[:8] == b'DBRDISK1', f'Unexpected DBR magic: {hdr[:8]!r}'
+          virt_bytes = struct.unpack_from('<Q', hdr, 16)[0]
+          expected = 96 * (1 << 30)
+          assert virt_bytes == expected, f'data.dbr virtual size mismatch: {virt_bytes} != {expected}'
+          print(f'Verified fresh data.dbr: file={p.stat().st_size} bytes, virtual={virt_bytes} bytes (96.0 GiB)')
+          PY
+
+      - name: Re-verify ShengUfs targets unixnu before build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          text = Path('device/drivers/ShengUfs/RootLayout.h').read_text(encoding='utf-8')
+          assert 'static const char wanted[] = "unixnu";' in text, 'ShengUfs unixnu patch missing!'
+          assert 'static const char wanted[] = "userdata";' not in text, 'ShengUfs still references userdata!'
+          print('Confirmed ShengUfs/RootLayout.h targets unixnu exclusively')
+          PY
+
+      - name: Build images
+        id: build-images
+        working-directory: device
+        run: |
+          scripts/package.sh \
+            --os macos-27 \
+            --page-size "${{ inputs.page_size }}" \
+            --ram "${{ inputs.ram }}" \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng
+
+      - name: Build root storage
+        if: inputs.root_storage
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+
+      - name: Verify artifact consistency and 128 GiB partition fit
+        env:
+          BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
+          RAM_TARGET: ${{ inputs.ram }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          work = Path(os.environ['WORK_DIR'])
+          manifest = json.loads((work / 'package.manifest.json').read_text(encoding='utf-8'))
+          inputs_json = json.loads((work / 'runtime/inputs.json').read_text(encoding='utf-8'))
+
+          m_uuid = manifest['runtime']['data_volume_uuid']
+          i_uuid = inputs_json['data_volume_uuid']
+          assert m_uuid == i_uuid, f'Data volume UUID mismatch: manifest={m_uuid} inputs={i_uuid}'
+          print(f'Data volume UUID matched: {m_uuid}')
+
+          if os.environ['RAM_TARGET'] == '16gb':
+              b16 = work / 'boot/boot-16gb.img'
+              bdef = work / 'boot/boot.img'
+              assert b16.is_file() and bdef.is_file(), 'boot-16gb.img or boot.img missing'
+              assert hashlib.sha256(b16.read_bytes()).hexdigest() == hashlib.sha256(bdef.read_bytes()).hexdigest(), \
+                  'boot-16gb.img differs from boot.img'
+              print('Verified boot-16gb.img matches boot.img')
+
+          if os.environ['BUILD_ROOT_STORAGE'] == 'true':
+              ud_meta = json.loads((work / 'userdata/userdata-root.json').read_text(encoding='utf-8'))
+              img_bytes = ud_meta['image_bytes']
+              guard = 4 * (1 << 20)
+              data_bytes = 96 * (1 << 30)
+              log_reserve = 1 * (1 << 30)
+              part_bytes = 128 * (1 << 30)
+              used = img_bytes + guard + data_bytes + log_reserve
+              assert used <= part_bytes, f'Partition overflow: {used} > {part_bytes}'
+              headroom = part_bytes - used
+              print(f'128 GiB partition fit verified: root={img_bytes / (1<<30):.3f} GiB, '
+                    f'total_used={used / (1<<30):.3f} GiB, headroom={headroom / (1<<30):.3f} GiB')
+          PY
+
+      - name: Stage device artifacts
+        env:
+          BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          mkdir -p artifacts
+          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
+          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
+          [ -f "$WORK_DIR/runtime/inputs.json" ] && cp "$WORK_DIR/runtime/inputs.json" artifacts/
+          if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
+            cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
+            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+          fi
+          (cd artifacts && shasum -a 256 * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-dual-unixnu-${{ inputs.page_size }}-${{ inputs.ram }}
+          path: artifacts/
+          compression-level: 0
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs-${{ inputs.page_size }}
+          path: |
+            UniXNU/out/sheng/*/*/logs/*.log
+            UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
+            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
+            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
+          retention-days: 3
+
+      - name: Save build inputs (excluding Data seed)
+        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: sheng-macos27-dual-1tb-96g-v1-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            NativeMetal/target
+            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
+
+      - name: Save kernel compile records
+        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
+            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
