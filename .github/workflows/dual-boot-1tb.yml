@@ -329,24 +329,97 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          ARCH=$(uname -m)
+          # Install only missing small tools; never trigger source rebuilds of llvm/cmake/openssl on Intel.
+          NEED=()
+          command -v dtc >/dev/null || NEED+=(dtc)
+          command -v cmake >/dev/null || NEED+=(cmake)
+          command -v mformat >/dev/null || NEED+=(mtools)
+          command -v ninja >/dev/null || NEED+=(ninja)
+          command -v bison >/dev/null || NEED+=(bison)
+          command -v pkgconf >/dev/null || command -v pkg-config >/dev/null || NEED+=(pkgconf)
+          command -v unifdef >/dev/null || NEED+=(unifdef)
+          command -v zstd >/dev/null || NEED+=(zstd)
+          command -v glslangValidator >/dev/null || NEED+=(glslang)
+          if [ ! -d "$(brew --prefix openssl@3 2>/dev/null || echo /nonexistent)" ]; then
+            NEED+=(openssl@3)
+          fi
+          if [ ${#NEED[@]} -gt 0 ]; then
+            echo "Installing missing Homebrew tools: ${NEED[*]}"
+            brew install --force-bottle "${NEED[@]}" || brew install "${NEED[@]}"
+          else
+            echo "All small CLI tools already present!"
+          fi
+          # Install prebuilt ipsw directly from GitHub Releases (fast, avoids Homebrew tap source builds).
+          if ! command -v ipsw >/dev/null; then
+            IPSW_ARCH=$([ "$ARCH" = "arm64" ] && echo "arm64" || echo "x86_64")
+            mkdir -p "$HOME/.local/bin"
+            curl -fL --retry 3 "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_${IPSW_ARCH}.tar.gz" \
+              | tar -xz -C "$HOME/.local/bin" ipsw
+            chmod +x "$HOME/.local/bin/ipsw"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          # Locate preinstalled LLVM/LLD (prefer llvm + lld, then llvm@20, else official prebuilt LLVM tarball on x86_64).
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
+          LLVM_PREFIX=""
+          LLD_PREFIX=""
+          for cand in llvm llvm@20 llvm@19; do
+            p=$(brew --prefix "$cand" 2>/dev/null || true)
+            if [ -n "$p" ] && [ -x "$p/bin/clang" ]; then
+              LLVM_PREFIX="$p"
+              echo "Using preinstalled Homebrew $cand at $LLVM_PREFIX"
+              break
+            fi
+          done
+          for cand in lld lld@20 lld@19; do
+            p=$(brew --prefix "$cand" 2>/dev/null || true)
+            if [ -n "$p" ] && [ -x "$p/bin/lld-link" ]; then
+              LLD_PREFIX="$p"
+              echo "Using preinstalled Homebrew $cand at $LLD_PREFIX"
+              break
+            fi
+          done
+          if [ -z "$LLVM_PREFIX" ] || [ -z "$LLD_PREFIX" ]; then
+            if [ "$ARCH" = "x86_64" ]; then
+              if [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
+                LLD_PREFIX="$LLVM_PREFIX"
+              else
+                echo "Downloading official prebuilt LLVM 19.1.7 macOS X64 tarball (skips multi-hour source build)..."
+                mkdir -p "$(pwd)/llvm-prebuilt"
+                curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+                  | tar -xJ -C "$(pwd)/llvm-prebuilt" --strip-components=1
+                LLVM_PREFIX="$(pwd)/llvm-prebuilt"
+                LLD_PREFIX="$(pwd)/llvm-prebuilt"
+              fi
+            else
+              [ -n "$LLVM_PREFIX" ] || { brew install llvm; LLVM_PREFIX=$(brew --prefix llvm); }
+              [ -n "$LLD_PREFIX" ] || { brew install lld; LLD_PREFIX=$(brew --prefix lld); }
+            fi
+          fi
+          BISON_PREFIX=$(brew --prefix bison 2>/dev/null || true)
+          {
+            echo "$HOME/.cargo/bin"
+            [ -n "$BISON_PREFIX" ] && [ -d "$BISON_PREFIX/bin" ] && echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          "$TOOLCHAIN_DIR/clang" --version | head -n 1
+          "$TOOLCHAIN_DIR/lld-link" --version | head -n 1
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
 
+          if ! command -v rustup >/dev/null; then
+            brew install --force-bottle rustup || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
             PARSED=$(python3 - <<'PY'
