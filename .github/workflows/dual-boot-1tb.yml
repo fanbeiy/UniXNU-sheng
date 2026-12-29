@@ -409,20 +409,14 @@ jobs:
               if [ -n "$LLVM_PREFIX" ] && [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
                 LLD_PREFIX="$LLVM_PREFIX"
               else
-                echo "Downloading official prebuilt LLVM macOS X64 tarball for missing tool(s)..."
+                echo "Downloading official prebuilt LLVM 19.1.7 macOS X64 tarball for missing tool(s)..."
                 mkdir -p "$(pwd)/llvm-prebuilt"
-                if curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-macOS-X64.tar.xz" \
-                     | tar -xJ -C "$(pwd)/llvm-prebuilt" --strip-components=1; then
-                  echo "Extracted prebuilt LLVM 20.1.8 macOS X64"
-                else
-                  rm -rf "$(pwd)/llvm-prebuilt" && mkdir -p "$(pwd)/llvm-prebuilt"
-                  curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
-                    | tar -xJ -C "$(pwd)/llvm-prebuilt" --strip-components=1
-                  echo "Extracted prebuilt LLVM 19.1.7 macOS X64 (for lld-link)"
-                fi
+                curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+                  | tar -xJ -C "$(pwd)/llvm-prebuilt" --strip-components=1
                 # Keep preinstalled LLVM 20+ for llvm-objcopy (Mach-O --globalize-symbol requires LLVM 20+); only fill what was missing.
                 [ -n "$LLVM_PREFIX" ] || LLVM_PREFIX="$(pwd)/llvm-prebuilt"
                 [ -n "$LLD_PREFIX" ] || LLD_PREFIX="$(pwd)/llvm-prebuilt"
+                [ -x "$LLD_PREFIX/bin/lld-link" ] || { echo "lld-link missing at $LLD_PREFIX/bin/lld-link" >&2; exit 1; }
               fi
             else
               [ -n "$LLVM_PREFIX" ] || { brew install llvm; LLVM_PREFIX=$(brew --prefix llvm); }
@@ -441,7 +435,7 @@ jobs:
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           "$TOOLCHAIN_DIR/clang" --version | head -n 1
-          "$TOOLCHAIN_DIR/lld-link" --version | head -n 1
+          "$TOOLCHAIN_DIR/lld-link" --version | head -n 1 || { echo "lld-link check failed!" >&2; exit 1; }
           mkdir -p "$HOME/.local/bin"
           for name in llvm-objcopy llvm-nm llvm-lib llvm-rc llvm-ar llvm-ranlib llvm-strip; do
             [ -x "$LLVM_PREFIX/bin/$name" ] && ln -sf "$LLVM_PREFIX/bin/$name" "$HOME/.local/bin/$name"
