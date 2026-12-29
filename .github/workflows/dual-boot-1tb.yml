@@ -340,7 +340,10 @@ jobs:
           command -v cmake >/dev/null || NEED+=(cmake)
           command -v mformat >/dev/null || NEED+=(mtools)
           command -v ninja >/dev/null || NEED+=(ninja)
-          command -v bison >/dev/null || NEED+=(bison)
+          # macOS bundles /usr/bin/bison 2.3, which is too old for Mesa IR3 (>= 3.7); require keg-only Homebrew bison.
+          if [ ! -x "$(brew --prefix bison 2>/dev/null || echo /nonexistent)/bin/bison" ]; then
+            NEED+=(bison)
+          fi
           command -v pkgconf >/dev/null || command -v pkg-config >/dev/null || NEED+=(pkgconf)
           command -v unifdef >/dev/null || NEED+=(unifdef)
           command -v zstd >/dev/null || NEED+=(zstd)
@@ -349,7 +352,9 @@ jobs:
           fi
           if [ ${#NEED[@]} -gt 0 ]; then
             echo "Installing missing Homebrew tools: ${NEED[*]}"
-            brew install --force-bottle "${NEED[@]}" || brew install "${NEED[@]}"
+            for pkg in "${NEED[@]}"; do
+              brew install --force-bottle "$pkg" || brew install "$pkg"
+            done
           else
             echo "All small CLI tools already present!"
           fi
@@ -417,9 +422,11 @@ jobs:
             fi
           fi
           BISON_PREFIX=$(brew --prefix bison 2>/dev/null || true)
+          [ -x "$BISON_PREFIX/bin/bison" ] || { echo "Homebrew bison >= 3.7 not found at $BISON_PREFIX/bin/bison" >&2; exit 1; }
+          "$BISON_PREFIX/bin/bison" --version | head -n 1
           {
             echo "$HOME/.cargo/bin"
-            [ -n "$BISON_PREFIX" ] && [ -d "$BISON_PREFIX/bin" ] && echo "$BISON_PREFIX/bin"
+            echo "$BISON_PREFIX/bin"
           } >> "$GITHUB_PATH"
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
