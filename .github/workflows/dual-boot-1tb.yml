@@ -35,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dual-boot-1tb-${{ github.ref }}-${{ inputs.page_size }}-${{ inputs.ram }}
+  group: dual-boot-1tb-${{ github.ref }}-${{ inputs.page_size }}-${{ inputs.ram }}-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -344,7 +344,6 @@ jobs:
           command -v pkgconf >/dev/null || command -v pkg-config >/dev/null || NEED+=(pkgconf)
           command -v unifdef >/dev/null || NEED+=(unifdef)
           command -v zstd >/dev/null || NEED+=(zstd)
-          command -v glslangValidator >/dev/null || NEED+=(glslang)
           if [ ! -d "$(brew --prefix openssl@3 2>/dev/null || echo /nonexistent)" ]; then
             NEED+=(openssl@3)
           fi
@@ -362,6 +361,22 @@ jobs:
               | tar -xz -C "$HOME/.local/bin" ipsw
             chmod +x "$HOME/.local/bin/ipsw"
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+          # Install prebuilt Khronos glslang universal macOS archive (avoids Homebrew building cmake/spirv-tools/glslang from source on Intel).
+          if ! command -v glslangValidator >/dev/null; then
+            mkdir -p "$HOME/.local/glslang"
+            curl -fL --retry 3 "https://github.com/KhronosGroup/glslang/releases/download/main-tot/glslang-main-macos-universal-release.tar.gz" \
+              | tar -xz -C "$HOME/.local/glslang"
+            GLSLANG_BIN=$(find "$HOME/.local/glslang" -type f \( -name glslangValidator -o -name glslang \) | head -n 1)
+            [ -n "$GLSLANG_BIN" ] || { echo "glslang binary not found in archive" >&2; find "$HOME/.local/glslang" -maxdepth 3; exit 1; }
+            GLSLANG_DIR=$(dirname "$GLSLANG_BIN")
+            chmod +x "$GLSLANG_DIR"/*
+            if [ ! -e "$GLSLANG_DIR/glslangValidator" ] && [ -x "$GLSLANG_DIR/glslang" ]; then
+              ln -sf glslang "$GLSLANG_DIR/glslangValidator"
+            fi
+            echo "$GLSLANG_DIR" >> "$GITHUB_PATH"
+            export PATH="$GLSLANG_DIR:$PATH"
+            glslangValidator --version | head -n 3
           fi
           # Locate preinstalled LLVM/LLD (prefer llvm + lld, then llvm@20, else official prebuilt LLVM tarball on x86_64).
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
