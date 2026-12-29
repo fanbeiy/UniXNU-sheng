@@ -22,10 +22,10 @@ on:
         type: boolean
         default: true
       runner:
-        description: macOS runner label (macos-15 avoids macos-26 queue congestion)
+        description: macOS runner label (macos-26-intel avoids congested ARM64 queues)
         type: choice
-        options: ["macos-15", "macos-26", "macos-26-intel", "macos-15-intel"]
-        default: "macos-15"
+        options: ["macos-26-intel", "macos-15-intel", "macos-15", "macos-26"]
+        default: "macos-26-intel"
       unique_chip_id:
         description: Optional 8-hex-digit platform seed (empty uses secret UNIXNU_UNIQUE_CHIP_ID, else 00000001)
         type: string
@@ -185,12 +185,12 @@ jobs:
           board = tomllib.loads(Path('device/board.toml').read_text(encoding='utf-8'))
           ud = board['userdata']
           data_gib = board['os_overrides']['macos-27.3-26C5035r']['payload']['runtime']['data_gib']
-          assert ud['first_lba'] == 224191232, f"Unexpected first_lba: {ud['first_lba']}"
+          assert ud['first_lba'] == 179102464, f"Unexpected first_lba: {ud['first_lba']}"
           assert ud['last_lba'] == 257745663, f"Unexpected last_lba: {ud['last_lba']}"
           assert ud['lba_bytes'] == 4096, f"Unexpected lba_bytes: {ud['lba_bytes']}"
-          assert (ud['last_lba'] - ud['first_lba'] + 1) * ud['lba_bytes'] == 128 * (1 << 30), 'unixnu size must be exact 128 GiB'
-          assert data_gib == 96, f"Unexpected macOS data_gib: {data_gib}"
-          print('board.toml geometry verified: unixnu 128 GiB (224191232..257745663), macOS data_gib=96')
+          assert (ud['last_lba'] - ud['first_lba'] + 1) * ud['lba_bytes'] == 300 * (1 << 30), 'unixnu size must be exact 300 GiB'
+          assert data_gib == 256, f"Unexpected macOS data_gib: {data_gib}"
+          print('board.toml geometry verified: unixnu 300 GiB (179102464..257745663), macOS data_gib=256')
           PY
 
       - name: Patch ShengUfs to bind strictly to unixnu partition
@@ -318,8 +318,8 @@ jobs:
         id: build-cache
         uses: actions/cache/restore@v4
         with:
-          key: sheng-macos27-dual-1tb-96g-v1-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-dual-1tb-96g-v1-${{ inputs.page_size }}-${{ runner.os }}-
+          key: sheng-macos27-dual-1tb-256g-v1-${{ inputs.runner }}-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-dual-1tb-256g-v1-${{ inputs.runner }}-${{ inputs.page_size }}-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -365,6 +365,7 @@ jobs:
         id: kernel-sdk
         env:
           PAGE_SIZE: ${{ inputs.page_size }}
+          RUNNER_LABEL: ${{ inputs.runner }}
         run: |
           python3 - <<'PYTHON'
           import hashlib, os, subprocess
@@ -373,8 +374,9 @@ jobs:
               subprocess.check_output(['xcodebuild', '-version'])
               + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
               + os.environ['PAGE_SIZE'].encode()
+              + os.environ['RUNNER_LABEL'].encode()
           )
-          key = f"sheng-macos27-dual-1tb-kernel-v1-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
+          key = f"sheng-macos27-dual-1tb-kernel-v1-{os.environ['RUNNER_LABEL']}-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
               output.write('key=' + key + '\n')
           PYTHON
@@ -391,7 +393,7 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
             ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
 
-      - name: Prepare installation (fresh 96 GiB Data seed)
+      - name: Prepare installation (fresh 256 GiB Data seed)
         working-directory: UniXNU
         env:
           DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
@@ -414,9 +416,9 @@ jobs:
           hdr = p.read_bytes()[:32]
           assert hdr[:8] == b'DBRDISK1', f'Unexpected DBR magic: {hdr[:8]!r}'
           virt_bytes = struct.unpack_from('<Q', hdr, 16)[0]
-          expected = 96 * (1 << 30)
+          expected = 256 * (1 << 30)
           assert virt_bytes == expected, f'data.dbr virtual size mismatch: {virt_bytes} != {expected}'
-          print(f'Verified fresh data.dbr: file={p.stat().st_size} bytes, virtual={virt_bytes} bytes (96.0 GiB)')
+          print(f'Verified fresh data.dbr: file={p.stat().st_size} bytes, virtual={virt_bytes} bytes (256.0 GiB)')
           PY
 
       - name: Re-verify ShengUfs targets unixnu before build
@@ -458,7 +460,7 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
-      - name: Verify artifact consistency and 128 GiB partition fit
+      - name: Verify artifact consistency and 300 GiB partition fit
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
           RAM_TARGET: ${{ inputs.ram }}
@@ -489,13 +491,13 @@ jobs:
               ud_meta = json.loads((work / 'userdata/userdata-root.json').read_text(encoding='utf-8'))
               img_bytes = ud_meta['image_bytes']
               guard = 4 * (1 << 20)
-              data_bytes = 96 * (1 << 30)
+              data_bytes = 256 * (1 << 30)
               log_reserve = 1 * (1 << 30)
-              part_bytes = 128 * (1 << 30)
+              part_bytes = 300 * (1 << 30)
               used = img_bytes + guard + data_bytes + log_reserve
               assert used <= part_bytes, f'Partition overflow: {used} > {part_bytes}'
               headroom = part_bytes - used
-              print(f'128 GiB partition fit verified: root={img_bytes / (1<<30):.3f} GiB, '
+              print(f'300 GiB partition fit verified: root={img_bytes / (1<<30):.3f} GiB, '
                     f'total_used={used / (1<<30):.3f} GiB, headroom={headroom / (1<<30):.3f} GiB')
           PY
 
@@ -536,7 +538,7 @@ jobs:
         if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          key: sheng-macos27-dual-1tb-96g-v1-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          key: sheng-macos27-dual-1tb-256g-v1-${{ inputs.runner }}-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             NativeMetal/target
