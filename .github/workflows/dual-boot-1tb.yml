@@ -457,14 +457,20 @@ jobs:
           fi
           [ -x "$BREW_PREFIX/opt/llvm/bin/llvm-objcopy" ] || { echo "$BREW_PREFIX/opt/llvm/bin/llvm-objcopy missing!" >&2; exit 1; }
           mkdir -p "$HOME/.local/bin"
-          for name in llvm-objcopy llvm-nm llvm-lib llvm-rc llvm-ar llvm-ranlib llvm-strip llvm-as llvm-objdump; do
-            [ -x "$LLVM_PREFIX/bin/$name" ] && ln -sf "$LLVM_PREFIX/bin/$name" "$HOME/.local/bin/$name"
+          for tool_path in "$LLVM_PREFIX"/bin/llvm-*; do
+            [ -x "$tool_path" ] && ln -sf "$tool_path" "$HOME/.local/bin/$(basename "$tool_path")"
           done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$HOME/.local/bin/lld-link"
+          for name in lld lld-link ld.lld ld64.lld wasm-ld; do
+            [ -x "$LLD_PREFIX/bin/$name" ] && ln -sf "$LLD_PREFIX/bin/$name" "$HOME/.local/bin/$name"
+          done
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
-          command -v llvm-objcopy
+          for req in llvm-objcopy llvm-nm llvm-size llvm-readelf ld.lld lld-link; do
+            command -v "$req" >/dev/null || { echo "Missing required tool on PATH: $req" >&2; exit 1; }
+          done
+          echo "Verified PATH tools: llvm-objcopy, llvm-nm, llvm-size, llvm-readelf, ld.lld, lld-link"
           llvm-objcopy --version | head -n 1
+          ld.lld --version | head -n 1
           ls -ld "$BREW_PREFIX/opt/llvm"
           python3 - <<'PY'
           import subprocess, tempfile
