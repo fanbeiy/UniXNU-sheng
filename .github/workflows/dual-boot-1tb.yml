@@ -388,15 +388,15 @@ jobs:
           mkdir -p "$TOOLCHAIN_DIR"
           LLVM_PREFIX=""
           LLD_PREFIX=""
-          for cand in llvm llvm@20 llvm@19; do
+          for cand in llvm llvm@21 llvm@20; do
             p=$(brew --prefix "$cand" 2>/dev/null || true)
-            if [ -n "$p" ] && [ -x "$p/bin/clang" ]; then
+            if [ -n "$p" ] && [ -x "$p/bin/llvm-objcopy" ]; then
               LLVM_PREFIX="$p"
               echo "Using preinstalled Homebrew $cand at $LLVM_PREFIX"
               break
             fi
           done
-          for cand in lld lld@20 lld@19; do
+          for cand in lld lld@21 lld@20 lld@19; do
             p=$(brew --prefix "$cand" 2>/dev/null || true)
             if [ -n "$p" ] && [ -x "$p/bin/lld-link" ]; then
               LLD_PREFIX="$p"
@@ -406,15 +406,23 @@ jobs:
           done
           if [ -z "$LLVM_PREFIX" ] || [ -z "$LLD_PREFIX" ]; then
             if [ "$ARCH" = "x86_64" ]; then
-              if [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
+              if [ -n "$LLVM_PREFIX" ] && [ -x "$LLVM_PREFIX/bin/lld-link" ]; then
                 LLD_PREFIX="$LLVM_PREFIX"
               else
-                echo "Downloading official prebuilt LLVM 19.1.7 macOS X64 tarball (skips multi-hour source build)..."
+                echo "Downloading official prebuilt LLVM macOS X64 tarball for missing tool(s)..."
                 mkdir -p "$(pwd)/llvm-prebuilt"
-                curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
-                  | tar -xJ -C "$(pwd)/llvm-prebuilt" --strip-components=1
-                LLVM_PREFIX="$(pwd)/llvm-prebuilt"
-                LLD_PREFIX="$(pwd)/llvm-prebuilt"
+                if curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-macOS-X64.tar.xz" \
+                     | tar -xJ -C "$(pwd)/llvm-prebuilt" --strip-components=1; then
+                  echo "Extracted prebuilt LLVM 20.1.8 macOS X64"
+                else
+                  rm -rf "$(pwd)/llvm-prebuilt" && mkdir -p "$(pwd)/llvm-prebuilt"
+                  curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+                    | tar -xJ -C "$(pwd)/llvm-prebuilt" --strip-components=1
+                  echo "Extracted prebuilt LLVM 19.1.7 macOS X64 (for lld-link)"
+                fi
+                # Keep preinstalled LLVM 20+ for llvm-objcopy (Mach-O --globalize-symbol requires LLVM 20+); only fill what was missing.
+                [ -n "$LLVM_PREFIX" ] || LLVM_PREFIX="$(pwd)/llvm-prebuilt"
+                [ -n "$LLD_PREFIX" ] || LLD_PREFIX="$(pwd)/llvm-prebuilt"
               fi
             else
               [ -n "$LLVM_PREFIX" ] || { brew install llvm; LLVM_PREFIX=$(brew --prefix llvm); }
@@ -443,6 +451,17 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           command -v llvm-objcopy
           llvm-objcopy --version | head -n 1
+          python3 - <<'PY'
+          import subprocess, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              td = Path(td)
+              c, o1, o2 = td / 't.c', td / 't.o', td / 't2.o'
+              c.write_text('static void f(void) {}\nvoid g(void) { f(); }\n')
+              subprocess.run(['clang', '-arch', 'arm64', '-c', str(c), '-o', str(o1)], check=True)
+              subprocess.run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=_f', str(o1), str(o2)], check=True)
+              print('Verified llvm-objcopy Mach-O --globalize-symbol works!')
+          PY
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
