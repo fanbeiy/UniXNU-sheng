@@ -430,12 +430,26 @@ jobs:
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
           } >> "$GITHUB_PATH"
+          # CLANG_BIN (UEFI CLANGPDB) requires matching clang + lld-link + llvm-lib + llvm-rc versions:
+          UEFI_PREFIX="$LLVM_PREFIX"
+          if [ "$LLD_PREFIX" != "$LLVM_PREFIX" ] && [ -x "$LLD_PREFIX/bin/clang" ]; then
+            UEFI_PREFIX="$LLD_PREFIX"
+          fi
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+            ln -sf "$UEFI_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
-          "$TOOLCHAIN_DIR/clang" --version | head -n 1
-          "$TOOLCHAIN_DIR/lld-link" --version | head -n 1 || { echo "lld-link check failed!" >&2; exit 1; }
+          CLANG_VER=$("$TOOLCHAIN_DIR/clang" --version | head -n 1)
+          LLD_VER=$("$TOOLCHAIN_DIR/lld-link" --version | head -n 1)
+          echo "UEFI CLANG_BIN clang: $CLANG_VER"
+          echo "UEFI CLANG_BIN lld:   $LLD_VER"
+          python3 - "$CLANG_VER" "$LLD_VER" <<'PY'
+          import re, sys
+          c = re.search(r'(\d+\.\d+\.\d+)', sys.argv[1])
+          l = re.search(r'(\d+\.\d+\.\d+)', sys.argv[2])
+          assert c and l and c.group(1) == l.group(1), f'Mismatched CLANG_BIN versions: {sys.argv[1]!r} vs {sys.argv[2]!r}'
+          print(f'Verified matching CLANG_BIN release: {c.group(1)}')
+          PY
           mkdir -p "$HOME/.local/bin"
           for name in llvm-objcopy llvm-nm llvm-lib llvm-rc llvm-ar llvm-ranlib llvm-strip; do
             [ -x "$LLVM_PREFIX/bin/$name" ] && ln -sf "$LLVM_PREFIX/bin/$name" "$HOME/.local/bin/$name"
